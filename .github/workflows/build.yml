@@ -70,7 +70,18 @@ jobs:
       - name: Zip the portable folder
         shell: pwsh
         run: |
-          & tar.exe -a -c -f "outputs/EasyRead-$($env:PKG_VERSION)-win64-portable.zip" -C outputs EasyRead
+          $zip = "outputs/EasyRead-$($env:PKG_VERSION)-win64-portable.zip"
+          # A bare `tar.exe` resolves to Git's GNU tar, which cannot write a zip.
+          # The bsdtar that ships with Windows can, and it is an order of
+          # magnitude faster than Compress-Archive on a 370 MB tree.
+          $bsdtar = Join-Path $env:SystemRoot 'System32\tar.exe'
+          if (Test-Path $bsdtar) {
+            & $bsdtar -a -c -f $zip -C outputs EasyRead
+            if ($LASTEXITCODE -ne 0) { throw "bsdtar failed with $LASTEXITCODE" }
+          } else {
+            Compress-Archive -Path 'outputs/EasyRead' -DestinationPath $zip
+          }
+          if (-not (Test-Path $zip)) { throw 'the portable zip was not created' }
 
       - name: Show what was produced
         shell: pwsh
