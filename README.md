@@ -23,6 +23,9 @@ The installer is **not code-signed**, so the first launch shows a SmartScreen
 "unknown publisher" prompt — choose 更多信息 → 仍要运行. Neither build phones
 home, and nothing is downloaded at first run.
 
+> 中文使用说明：[docs/使用说明.md](docs/使用说明.md) —— 安装、导入书籍、阅读操作、
+> 快捷键、WebDAV 配置、数据备份与常见问题。
+
 ## Features
 
 - Import and manage **TXT, Markdown, EPUB, PDF, MOBI, AZW, AZW3, FB2, CBZ, RTF
@@ -56,8 +59,9 @@ home, and nothing is downloaded at first run.
 - **Bookmarks and notes** (`Ctrl+D`, `Ctrl+Shift+N`, `Ctrl+Shift+B`), stored per
   book in `%APPDATA%\EasyRead\bookmarks.json`; notes can be edited later and a
   plain bookmark can grow a note
-- Typography controls: **A− / A+** (12–32 px), three themes (日间 / 夜间 / 护眼),
-  and adjustable line height in preferences
+- Typography controls: **A− / A+** (12–32 px) and three themes (日间 / 夜间 /
+  护眼). Line height comes from `preferences.json` (`readerLineHeight`, default
+  1.82); there is no slider for it yet
 - **Immersive reading**: hide the shelf with `Ctrl+Shift+S`; the reading column
   re-flows without losing your place
 - **Publisher layout** for EPUB (View → 使用出版方排版) inlines the book's own CSS
@@ -227,6 +231,8 @@ re-copy `pdfjs-dist/build` + `cmaps` + `standard_fonts` there when upgrading it.
 - `tools/package-app.js` — portable build in `outputs/EasyRead`
 - `tools/unzip.js` — small ZIP extractor (used to install the Electron runtime
   from a mirror when the default download is unavailable)
+- `docs/使用说明.md` — the end-user manual (Chinese): install, import, reading,
+  shortcuts, WebDAV setup, backups, troubleshooting
 
 ## Data locations
 
