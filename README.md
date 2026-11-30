@@ -7,6 +7,20 @@ the pagination engine, themes and controls behave the way the Mac build does.
 
 Support this project on 爱发电: <https://ifdian.net/a/easyread>
 
+## Download
+
+Prebuilt binaries live on the
+[releases page](https://github.com/KBDZequalsCK/EasyRead-Windows/releases):
+
+- **`EasyRead-1.0.0-Setup.exe`** — NSIS installer, with Start Menu and desktop
+  shortcuts and an uninstall entry in 应用和功能
+- **`EasyRead-1.0.0-win64-portable.zip`** — portable folder; unzip anywhere,
+  run `EasyRead\EasyRead.exe`, and deleting the folder uninstalls it
+
+The installer is **not code-signed**, so the first launch shows a SmartScreen
+"unknown publisher" prompt — choose 更多信息 → 仍要运行. Neither build phones
+home, and nothing is downloaded at first run.
+
 ## Features
 
 - Import and manage **TXT, Markdown, EPUB, PDF, MOBI, AZW, AZW3, FB2, CBZ, RTF
@@ -90,16 +104,22 @@ Support this project on 爱发电: <https://ifdian.net/a/easyread>
 
 Windows 10 or later, 64-bit. No other software is required.
 
-## Install from a local build
+## Build the binaries yourself
 
 The build scripts produce ready-to-use binaries in `outputs/` (not tracked in
-Git):
+Git). `.github/workflows/build.yml` runs the same two scripts on every push and
+publishes both as workflow artifacts, so a green run is always downloadable
+without building locally:
 
 - `npm run dist` creates `EasyRead-1.0.0-Setup.exe` — an NSIS installer with
   Start Menu and desktop shortcuts, and an uninstaller in 应用和功能
 - `npm run pack` creates `EasyRead/` — a portable folder that can be copied
   anywhere (including a USB stick); double-click `EasyRead.exe`, and deleting
   the folder uninstalls it
+
+Pushing a `v*` tag additionally attaches both files to that GitHub release. The
+workflow uses no third-party actions and the release step uploads with the
+runner's own `gh` CLI.
 
 Both carry the same app. On first launch, click the folder button at the right
 of the library bar and pick the folder that holds your books.
