@@ -71,17 +71,14 @@ jobs:
         shell: pwsh
         run: |
           $zip = "outputs/EasyRead-$($env:PKG_VERSION)-win64-portable.zip"
-          # A bare `tar.exe` resolves to Git's GNU tar, which cannot write a zip.
-          # The bsdtar that ships with Windows can, and it is an order of
-          # magnitude faster than Compress-Archive on a 370 MB tree.
-          $bsdtar = Join-Path $env:SystemRoot 'System32\tar.exe'
-          if (Test-Path $bsdtar) {
-            & $bsdtar -a -c -f $zip -C outputs EasyRead
-            if ($LASTEXITCODE -ne 0) { throw "bsdtar failed with $LASTEXITCODE" }
-          } else {
-            Compress-Archive -Path 'outputs/EasyRead' -DestinationPath $zip
-          }
+          # Compress-Archive rather than tar.exe: a bare tar.exe resolves to
+          # Git's GNU tar, which has no zip writer, and the bsdtar under System32
+          # dies with an access violation on this tree (0xC0000005) on the
+          # Windows Server 2025 image.
+          Compress-Archive -Path 'outputs/EasyRead' -DestinationPath $zip -CompressionLevel Optimal
           if (-not (Test-Path $zip)) { throw 'the portable zip was not created' }
+          Get-Item $zip |
+            Select-Object Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
 
       - name: Show what was produced
         shell: pwsh
