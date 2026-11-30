@@ -34,6 +34,11 @@ function main() {
       '--win',
       'nsis',
       '--x64',
+      // electron-builder implicitly publishes when HEAD carries a tag, which
+      // then fails with "GitHub Personal Access Token is not set". Producing the
+      // file locally is the whole job here; pushing it anywhere is not.
+      '--publish',
+      'never',
       '-c.directories.output=' + stage,
     ], {
       cwd: ROOT,
