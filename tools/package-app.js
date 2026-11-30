@@ -10,12 +10,27 @@
 
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { stampExecutable } = require('./stamp-exe');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(ROOT, 'outputs', 'EasyRead');
 const ELECTRON_DIST = path.join(ROOT, 'node_modules', 'electron', 'dist');
 const APP_DIR = path.join(OUT, 'resources', 'app');
+
+/**
+ * Electron 45 dropped its postinstall hook: `npm ci` installs the package but
+ * no runtime, and the binary is fetched the first time something calls
+ * `require('electron')`. Nothing in this script does, so ask for it explicitly
+ * instead of failing on a fresh clone or a CI runner.
+ */
+function ensureRuntime() {
+  if (fs.existsSync(path.join(ELECTRON_DIST, 'electron.exe'))) return;
+  const installer = path.join(ROOT, 'node_modules', 'electron', 'install.js');
+  if (!fs.existsSync(installer)) return;
+  console.log('fetching the Electron runtime');
+  execFileSync(process.execPath, [installer], { cwd: ROOT, stdio: 'inherit' });
+}
 
 function copyDir(from, to, filter) {
   fs.mkdirSync(to, { recursive: true });
@@ -61,8 +76,11 @@ function resolveDependencies(roots) {
 }
 
 function main() {
+  ensureRuntime();
   if (!fs.existsSync(ELECTRON_DIST)) {
-    console.error('Electron runtime not found. Run `npm install` first.');
+    console.error(
+      'Electron runtime not found. Run `npm ci`, then `node node_modules/electron/install.js`.'
+    );
     process.exit(1);
   }
 
