@@ -1,5 +1,7 @@
 # EasyRead for Windows
 
+[![Build](https://github.com/KBDZequalsCK/EasyRead-Windows/actions/workflows/build.yml/badge.svg)](https://github.com/KBDZequalsCK/EasyRead-Windows/actions/workflows/build.yml)
+
 A minimal native reading app for Windows, ported from
 [EasyRead for Intel Mac](https://github.com/KBDZequalsCK/EasyRead). Same
 bookshelf, same reading surface, same format coverage — rebuilt on Electron so
