@@ -14,9 +14,9 @@ Support this project on 爱发电: <https://ifdian.net/a/easyread>
 Prebuilt binaries live on the
 [releases page](https://github.com/KBDZequalsCK/EasyRead-Windows/releases):
 
-- **`EasyRead-1.0.0-Setup.exe`** — NSIS installer, with Start Menu and desktop
+- **`EasyRead-1.0.1-Setup.exe`** — NSIS installer, with Start Menu and desktop
   shortcuts and an uninstall entry in 应用和功能
-- **`EasyRead-1.0.0-win64-portable.zip`** — portable folder; unzip anywhere,
+- **`EasyRead-1.0.1-win64-portable.zip`** — portable folder; unzip anywhere,
   run `EasyRead\EasyRead.exe`, and deleting the folder uninstalls it
 
 The installer is **not code-signed**, so the first launch shows a SmartScreen
@@ -117,7 +117,7 @@ Git). `.github/workflows/build.yml` runs the same two scripts on every push and
 publishes both as workflow artifacts, so a green run is always downloadable
 without building locally:
 
-- `npm run dist` creates `EasyRead-1.0.0-Setup.exe` — an NSIS installer with
+- `npm run dist` creates `EasyRead-<version>-Setup.exe` — an NSIS installer with
   Start Menu and desktop shortcuts, and an uninstaller in 应用和功能
 - `npm run pack` creates `EasyRead/` — a portable folder that can be copied
   anywhere (including a USB stick); double-click `EasyRead.exe`, and deleting
