@@ -271,6 +271,28 @@ function persistSettings(settings) {
   }
 }
 
+/**
+ * Record that the cloud has confirmed these entries. Only a confirmed record
+ * can later be recognised as deleted on the other side; see applyVanishedEntries.
+ */
+function markCloudSeen(files) {
+  const seen = new Set(
+    (Array.isArray(files) ? files : [])
+      .map((entry) => String(entry.objectID || '').toLowerCase())
+      .filter(Boolean)
+  );
+  if (!seen.size) return;
+  const now = Date.now();
+  let changed = false;
+  for (const book of library.data.books) {
+    const id = String(book.objectID || '').toLowerCase();
+    if (!id || !seen.has(id) || Number(book.cloudSeenAt || 0)) continue;
+    book.cloudSeenAt = now;
+    changed = true;
+  }
+  if (changed) persistLibrary();
+}
+
 // ------------------------------------------------------------------ remote snapshot
 
 async function test(settingsOverride) {
@@ -467,6 +489,21 @@ function matchTombstone(entry) {
   return null;
 }
 
+/** Drop one local record and its CloudBooks copy. */
+function dropLocalBook(book) {
+  const index = library.data.books.indexOf(book);
+  if (index < 0) return false;
+  library.data.books.splice(index, 1);
+  if (book.path && cloudPath(book.path)) {
+    try {
+      if (fs.existsSync(book.path)) fs.unlinkSync(book.path);
+    } catch {
+      // The library record is gone either way; a stray file is harmless.
+    }
+  }
+  return true;
+}
+
 /**
  * Apply remote deletions locally. Without this the surviving local copy is
  * re-uploaded on the next sync (resurrecting the book everywhere) or fails
@@ -481,23 +518,69 @@ function applyRemoteRemovals(files, result) {
   for (const entry of tombstones) {
     const book = matchTombstone(entry);
     if (!book) continue;
-    const index = library.data.books.indexOf(book);
-    if (index < 0) continue;
-    library.data.books.splice(index, 1);
-    if (book.path && cloudPath(book.path)) {
-      try {
-        if (fs.existsSync(book.path)) fs.unlinkSync(book.path);
-      } catch {
-        // The library record is gone either way; a stray file is harmless.
-      }
-    }
-    removed += 1;
+    if (dropLocalBook(book)) removed += 1;
   }
   if (removed) {
     persistLibrary();
     if (result) result.removed = (result.removed || 0) + removed;
   }
   return removed;
+}
+
+/** Every identity a local record could be recognised by in a snapshot. */
+function localIdentities(book) {
+  const keys = [];
+  if (book.objectID) keys.push(`id:${String(book.objectID).toLowerCase()}`);
+  if (book.remotePath) keys.push(`path:${book.remotePath}`);
+  if (book.sha256) keys.push(`sha:${String(book.sha256).toLowerCase()}:${String(book.format || '').toLowerCase()}`);
+  return keys;
+}
+
+/**
+ * Some clients rebuild the whole snapshot from their own library instead of
+ * publishing a merge, so a tombstone written moments earlier can vanish and
+ * take the deletion record with it. A local record that no longer appears in
+ * the snapshot — neither live nor tombstoned — is therefore treated as deleted.
+ *
+ * The sweep is gated on the snapshot still describing this same library: at
+ * least one remaining local record must appear in it. An empty or foreign list
+ * is a broken publish, and mass-deleting the user's shelf to match it would be
+ * far worse than the duplicate it prevents.
+ */
+function applyVanishedEntries(files, result) {
+  const all = Array.isArray(files) ? files : [];
+  const localCloud = library.data.books.filter((book) => book.source === 'webdav');
+  if (!all.length || !localCloud.length) return { removed: 0, skipped: 0 };
+
+  const known = new Set();
+  for (const entry of all) {
+    const key = entryKey(entry);
+    if (key) known.add(key);
+  }
+  const anchored = localCloud.some((book) => localIdentities(book).some((key) => known.has(key)));
+  if (!anchored) {
+    const skipped = localCloud.filter((book) => localIdentities(book).length).length;
+    if (result && skipped) result.skipped = (result.skipped || 0) + skipped;
+    return { removed: 0, skipped };
+  }
+
+  let removed = 0;
+  for (const book of localCloud.slice()) {
+    // Only a record that was confirmed in the cloud at least once can have been
+    // deleted there. A book whose upload never reached the manifest is absent
+    // for a very different reason, and must survive to be uploaded again.
+    if (!Number(book.cloudSeenAt || 0)) continue;
+    const identities = localIdentities(book);
+    // A record without any identity cannot be judged; never delete it blindly.
+    if (!identities.length) continue;
+    if (identities.some((key) => known.has(key))) continue;
+    if (dropLocalBook(book)) removed += 1;
+  }
+  if (removed) {
+    persistLibrary();
+    if (result) result.vanished = (result.vanished || 0) + removed;
+  }
+  return { removed, skipped: 0 };
 }
 
 /**
@@ -548,7 +631,7 @@ function setEntryPosition(entry, percent, now, id) {
 
 // ------------------------------------------------------------------ download
 
-async function inspectLocalFile(book, entry) {
+async function inspectLocalFile(book, entry, remote) {
   if (!book || !book.path) return { usable: false, reason: 'missing' };
   let stat;
   try {
@@ -557,9 +640,10 @@ async function inspectLocalFile(book, entry) {
   } catch {
     return { usable: false, reason: 'missing' };
   }
-  const expectedSize = entrySize(entry);
-  if (hasEntrySize(entry) && stat.size !== expectedSize) return { usable: false, reason: 'size' };
-  const expectedSha = entrySha256(entry);
+  const expectedSize = remote && remote.size ? remote.size : entrySize(entry);
+  const sizeKnown = (remote && remote.size) || hasEntrySize(entry);
+  if (sizeKnown && stat.size !== expectedSize) return { usable: false, reason: 'size' };
+  const expectedSha = (remote && remote.sha256) || entrySha256(entry);
   if (expectedSha) {
     const actual = await sha256File(book.path);
     if (actual.toLowerCase() !== expectedSha) return { usable: false, reason: 'sha256', actualSha256: actual };
@@ -574,8 +658,139 @@ function safeRemoteName(remotePath, entry) {
   return type && path.extname(base).toLowerCase() !== `.${type}` ? `${base}.${type}` : base;
 }
 
-async function materializeDownload(client, entry, target, expected) {
-  const remotePath = entryObjectPath(entry);
+/** objectID → manifest index entry, which some clients refresh before the snapshot. */
+function manifestIndex(manifest) {
+  const map = new Map();
+  const books = manifest && Array.isArray(manifest.books) ? manifest.books : [];
+  for (const item of books) {
+    const id = String((item && item.objectID) || '').toLowerCase();
+    if (id) map.set(id, item);
+  }
+  return map;
+}
+
+/**
+ * Resolve the object a snapshot entry points at.
+ *
+ * A client that replaces a book's file is supposed to update both the entry's
+ * `extraJSON.webdav.path` and the manifest index. Some only update the index and
+ * `fileSize`, leaving the entry pointing at the previous object — downloading it
+ * then fails the size/SHA check for good. When the index agrees with the entry's
+ * declared size but disagrees with its pointer, the pointer is the stale part.
+ */
+function remoteObjectFor(entry, index) {
+  const own = { path: entryObjectPath(entry), sha256: entrySha256(entry), size: entrySize(entry) };
+  const item = index ? index.get(String(entry.objectID || '').toLowerCase()) : null;
+  if (!item || !item.remotePath || item.available === false) return own;
+  const size = Number(item.size || 0);
+  const sha = String(item.sha256 || '').toLowerCase();
+  if (!size || size !== own.size) return own;
+  if (item.remotePath === own.path && (!sha || sha === own.sha256)) return own;
+  try {
+    safeRemoteName(item.remotePath, entry);
+  } catch {
+    return own;
+  }
+  return { path: item.remotePath, sha256: sha || own.sha256, size };
+}
+
+/** Point a stale entry at the object the manifest index already advertises. */
+function repairEntryObject(entry, index) {
+  const remote = remoteObjectFor(entry, index);
+  if (!remote.path || remote.path === entryObjectPath(entry)) return false;
+  let extra;
+  try {
+    extra = JSON.parse(entry.extraJSON || '{}');
+  } catch {
+    return false;
+  }
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return false;
+  const webdav = extra.webdav && typeof extra.webdav === 'object' ? extra.webdav : (extra.webdav = {});
+  webdav.path = remote.path;
+  if (remote.sha256) webdav.sha256 = remote.sha256;
+  webdav.syncedAt = Date.now();
+  entry.extraJSON = JSON.stringify(extra);
+  if (remote.size) entry.fileSize = String(remote.size);
+  return true;
+}
+
+// ------------------------------------------------------------ local file names
+
+const LOCAL_STEM_MAX = 70;
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
+const CONTENT_ADDRESSED_NAME = /^[0-9a-f]{64}(\.[a-z0-9]+)?$/i;
+
+/** Books live on the server under their content hash; locally they get a title. */
+function localFileParts(entry) {
+  let stem = String(entry.displayName || entry.author || '')
+    .replace(/[/\\:*?"<>|\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[. ]+|[. ]+$/, '');
+  if (!stem) stem = String(entry.objectID || '未命名').slice(0, 8);
+  if (WINDOWS_RESERVED_NAME.test(stem)) stem = `_${stem}`;
+  if (stem.length > LOCAL_STEM_MAX) stem = stem.slice(0, LOCAL_STEM_MAX).replace(/[. ]+$/, '');
+  const type = String(entry.fileType || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return { stem, ext: type ? `.${type}` : '' };
+}
+
+function nameOwnedByOther(full, bookId) {
+  const resolved = path.resolve(full);
+  return library.data.books.some(
+    (book) => book.id !== bookId && path.resolve(book.path || '') === resolved
+  );
+}
+
+/** First readable name no other record has claimed; `(2)`, `(3)`… on collisions. */
+function localNameFor(entry, bookId) {
+  const dir = localDownloadDir();
+  const { stem, ext } = localFileParts(entry);
+  for (let index = 1; index < 100; index += 1) {
+    const name = index === 1 ? `${stem}${ext}` : `${stem} (${index})${ext}`;
+    if (!nameOwnedByOther(path.join(dir, name), bookId)) return name;
+  }
+  return `${stem} (${String(entrySha256(entry) || crypto.randomBytes(4).toString('hex')).slice(0, 8)})${ext}`;
+}
+
+/** Like localNameFor, but the name must also be unused on disk. */
+function freeLocalName(entry, bookId) {
+  const dir = localDownloadDir();
+  const { stem, ext } = localFileParts(entry);
+  for (let index = 2; index < 100; index += 1) {
+    const name = `${stem} (${index})${ext}`;
+    const full = path.join(dir, name);
+    if (!fs.existsSync(full) && !nameOwnedByOther(full, bookId)) return name;
+  }
+  return `${stem} (${String(entrySha256(entry) || crypto.randomBytes(4).toString('hex')).slice(0, 8)})${ext}`;
+}
+
+/**
+ * CloudBooks used to mirror the content-addressed remote names, which say
+ * nothing in Explorer. Rename such a file to the book's own name; a book the
+ * reader holds open keeps its old name until the next sync retries.
+ */
+function renameToReadableName(book, entry) {
+  if (!book || !book.path || !cloudPath(book.path)) return;
+  if (!CONTENT_ADDRESSED_NAME.test(path.basename(book.path))) return;
+  const target = path.join(localDownloadDir(), localNameFor(entry, book.id));
+  if (path.resolve(target) === path.resolve(book.path)) return;
+  try {
+    if (fs.existsSync(target)) return;
+    const previous = path.resolve(book.path);
+    fs.renameSync(book.path, target);
+    book.path = target;
+    // A folder import may alias the very same file; keep it pointing at it
+    // instead of leaving a record whose path no longer exists.
+    for (const other of library.data.books) {
+      if (other === book || !other.path) continue;
+      if (path.resolve(other.path) === previous) other.path = target;
+    }
+  } catch {
+    // Locked or blocked; the next sync tries again.
+  }
+}
+
+async function materializeDownload(client, remotePath, target, expected) {
   const tmp = path.join(
     path.dirname(target),
     `.${path.basename(target)}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`
@@ -594,7 +809,7 @@ async function materializeDownload(client, entry, target, expected) {
   }
 }
 
-function cloudRecord(entry, target, percent, info) {
+function cloudRecord(entry, target, percent, info, remote) {
   const base = path.basename(target);
   const display = String(entry.displayName || path.basename(base, path.extname(base)));
   const authorMatch = /\s*[（(]([^（()）]*)[)）]\s*$/.exec(display);
@@ -614,20 +829,22 @@ function cloudRecord(entry, target, percent, info) {
     deviceId: String(entry.deviceId || entry.progressDeviceId || ''),
     lastOpenedAt: null,
     source: 'webdav',
-    remotePath: entryObjectPath(entry),
+    remotePath: (remote && remote.path) || entryObjectPath(entry),
     objectID: entry.objectID || '',
-    sha256: String(entrySha256(entry) || info.sha256 || ''),
-    fileSize: Number(entrySize(entry) || info.size || 0),
+    sha256: String((remote && remote.sha256) || entrySha256(entry) || info.sha256 || ''),
+    fileSize: Number((remote && remote.size) || entrySize(entry) || info.size || 0),
+    cloudSeenAt: Date.now(),
   };
 }
 
-function bindCloudRecord(book, entry, target, info) {
+function bindCloudRecord(book, entry, target, info, remote) {
   book.source = 'webdav';
   book.path = target;
-  book.remotePath = entryObjectPath(entry);
+  book.remotePath = (remote && remote.path) || entryObjectPath(entry);
   book.objectID = entry.objectID || book.objectID || '';
-  book.sha256 = String(entrySha256(entry) || info.sha256 || book.sha256 || '');
-  book.fileSize = Number(entrySize(entry) || info.size || book.fileSize || 0);
+  book.sha256 = String((remote && remote.sha256) || entrySha256(entry) || info.sha256 || book.sha256 || '');
+  book.fileSize = Number((remote && remote.size) || entrySize(entry) || info.size || book.fileSize || 0);
+  book.cloudSeenAt = Date.now();
 }
 
 async function download(client, result, loadedSnapshot) {
@@ -642,26 +859,29 @@ async function download(client, result, loadedSnapshot) {
   }
   if (!Array.isArray(snapshot.payload.files)) throw new Error('云端 readerzen.json 缺少 files 数组');
   applyRemoteRemovals(snapshot.payload.files, result);
+  applyVanishedEntries(snapshot.payload.files, result);
   const files = snapshot.payload.files.filter((entry) => Number(entry.isRemove || 0) === 0);
   const dir = localDownloadDir();
+  const cloudIndex = manifestIndex(snapshot.manifest);
 
-  for (let index = 0; index < files.length; index++) {
-    const entry = files[index];
-    emit({ stage: 'downloading', done: index + 1, total: files.length, message: `下载 ${index + 1}/${files.length}` });
+  for (let i = 0; i < files.length; i++) {
+    const entry = files[i];
+    emit({ stage: 'downloading', done: i + 1, total: files.length, message: `下载 ${i + 1}/${files.length}` });
     const type = String(entry.fileType || '').toLowerCase();
     if (!books.SUPPORTED.includes(type)) continue;
-    const remotePath = entryObjectPath(entry);
-    if (!remotePath) {
+    const remote = remoteObjectFor(entry, cloudIndex);
+    if (!remote.path) {
       recordFailure(result, entry.displayName || entry.objectID, new Error('云端记录缺少文件路径'));
       continue;
     }
     const percent = entryPercent(entry);
     const existing = matchLocalBook(entry);
     try {
-      const inspection = await inspectLocalFile(existing, entry);
+      const inspection = await inspectLocalFile(existing, entry, remote);
       if (existing && inspection.usable) {
         bindCloudRecord(existing, entry, existing.path, inspection);
         applyCloudPosition(existing, percent, entry);
+        renameToReadableName(existing, entry);
         continue;
       }
 
@@ -669,31 +889,34 @@ async function download(client, result, loadedSnapshot) {
       if (existing && cloudPath(existing.path)) {
         target = path.resolve(existing.path);
       } else {
-        const base = safeRemoteName(remotePath, entry);
+        // Validates the remote path; the local file gets the book's own name.
+        safeRemoteName(remote.path, entry);
+        const base = localNameFor(entry, existing && existing.id);
         target = path.join(dir, base);
         if (fs.existsSync(target)) {
           const probe = { path: target };
           const targetInspection = await inspectLocalFile(probe, entry);
           if (!targetInspection.usable) {
-            target = path.join(dir, `${entrySha256(entry) || crypto.randomBytes(8).toString('hex')}-${base}`);
+            target = path.join(dir, freeLocalName(entry, existing && existing.id));
           }
         }
       }
       if (!cloudPath(target)) throw new Error('拒绝覆盖 CloudBooks 之外的用户文件');
-      const info = await materializeDownload(client, entry, target, {
-        size: hasEntrySize(entry) ? entrySize(entry) : null,
-        sha256: entrySha256(entry),
+      const info = await materializeDownload(client, remote.path, target, {
+        size: remote.size ? remote.size : null,
+        sha256: remote.sha256,
       });
       if (existing) {
-        bindCloudRecord(existing, entry, target, info);
+        bindCloudRecord(existing, entry, target, info, remote);
         applyCloudPosition(existing, percent, entry);
+        renameToReadableName(existing, entry);
       } else {
-        library.data.books.push(cloudRecord(entry, target, percent, info));
+        library.data.books.push(cloudRecord(entry, target, percent, info, remote));
       }
       result.downloaded += 1;
       if (inspection.reason) result.repaired += 1;
     } catch (error) {
-      recordFailure(result, entry.displayName || path.basename(remotePath), error);
+      recordFailure(result, entry.displayName || path.basename(remote.path), error);
     }
   }
   persistLibrary();
@@ -710,6 +933,7 @@ async function upload(client, result, snapshot) {
   // Honour cloud tombstones before choosing candidates; otherwise a book
   // deleted on another device is re-uploaded (or fails with HTTP 409).
   applyRemoteRemovals(snapshot.payload && snapshot.payload.files, result);
+  applyVanishedEntries(snapshot.payload && snapshot.payload.files, result);
   const candidates = library.data.books.filter((book) => books.isPhoneSyncable(book.path));
 
   const existingNames = new Set();
@@ -725,6 +949,9 @@ async function upload(client, result, snapshot) {
   }
 
   const allEntries = snapshot.payload && Array.isArray(snapshot.payload.files) ? snapshot.payload.files : [];
+  // Some clients refresh the manifest index but leave the snapshot entry
+  // pointing at the previous object; fix those before republishing.
+  const cloudIndex = manifestIndex(snapshot.manifest);
   // Tombstones must survive the next publish: they are the deletion records
   // every not-yet-synced device relies on. Matching, however, only ever sees
   // live entries, so a locally re-added book never binds to a deleted entry.
@@ -763,6 +990,7 @@ async function upload(client, result, snapshot) {
 
     try {
       if (matched) {
+        if (repairEntryObject(matched, cloudIndex)) result.repaired += 1;
         const remoteAt = Number(matched.progressUpdatedAt || matched.updatedAt || 0);
         const remoteDevice = String(matched.deviceId || matched.progressDeviceId || '');
         if (localAt && remoteAt) {
@@ -858,6 +1086,49 @@ function makeEntry(book, digest, remoteName, size, key, now, percent, id) {
   return entry;
 }
 
+/**
+ * A deletion record for a book the snapshot no longer lists. Clients that
+ * rebuild the snapshot instead of merging can drop a tombstone; without this
+ * the device that still holds the book simply re-uploads it as a new entry.
+ */
+function tombstoneFor(book, now, key, id) {
+  const type = String(book.format || '').toLowerCase();
+  const remotePath = book.remotePath || (book.sha256 ? `objects/books/${book.sha256}.${type}` : '');
+  if (!book.objectID && !remotePath) return null;
+  const display = displayNameFor(book);
+  const extra = {
+    schemaVersion: 1,
+    webdav: { accountKey: key, path: remotePath, sha256: book.sha256 || '', syncedAt: now },
+  };
+  return {
+    author: book.author || '',
+    createDate: book.addedAt || now,
+    deleteDate: now,
+    displayName: display,
+    extraJSON: JSON.stringify(extra),
+    fileSize: String(book.fileSize || 0),
+    fileType: type,
+    fromType: '',
+    isLock: 0,
+    isReadOver: 0,
+    isRemove: 1,
+    isTop: 0,
+    lastOpenDate: now,
+    objectID: book.objectID || '',
+    parentId: '',
+    picModel: 0,
+    pinYinName: normalizeName(display),
+    progress: String(localPercent(book)),
+    readChapter: 0,
+    readPage: 0,
+    score: 0,
+    updatedAt: now,
+    progressUpdatedAt: now,
+    deviceId: id,
+    progressDeviceId: id,
+  };
+}
+
 // ------------------------------------------------------------------ publish
 
 function cloneEntries(files) {
@@ -885,11 +1156,20 @@ function rebaseEntries(baseFiles, desiredFiles, latestFiles) {
     }
     if (wanted && (!before || JSON.stringify(before) !== JSON.stringify(wanted))) {
       if (current) {
+        // A deletion is not a progress edit: reading a book on another device must
+        // never outvote the tombstone that removed it. A genuine re-add creates a
+        // new objectID, so it never collides with the tombstone's identity.
+        const wantedRemoved = Number(wanted.isRemove || 0) !== 0;
+        const currentRemoved = Number(current.isRemove || 0) !== 0;
+        if (wantedRemoved !== currentRemoved) {
+          merged.push(Object.assign({}, current, wantedRemoved ? wanted : current));
+          continue;
+        }
         const localAt = Number(wanted.progressUpdatedAt || wanted.updatedAt || 0);
         const remoteAt = Number(current.progressUpdatedAt || current.updatedAt || 0);
         const localDevice = String(wanted.deviceId || wanted.progressDeviceId || '');
         const remoteDevice = String(current.deviceId || current.progressDeviceId || '');
-        const keepLocal = Number(wanted.isRemove || 0) !== 0 || !localAt || !remoteAt ||
+        const keepLocal = wantedRemoved || !localAt || !remoteAt ||
           localAt > remoteAt || (localAt === remoteAt && localDevice > remoteDevice);
         const winner = keepLocal ? wanted : current;
         merged.push(Object.assign({}, current, winner));
@@ -902,20 +1182,35 @@ function rebaseEntries(baseFiles, desiredFiles, latestFiles) {
   }
   // Preserve legacy entries without a stable identity instead of dropping them.
   for (const entry of latest) if (!entryKey(entry)) merged.push(entry);
+  // A tombstone we already knew about must survive our own publish. Losing it
+  // tells every device that has not synced yet that the book still exists, and
+  // the next upload resurrects it as a brand-new entry.
+  const mergedKeys = new Set(merged.map(entryKey).filter(Boolean));
+  for (const entry of base) {
+    const key = entryKey(entry);
+    if (key && !mergedKeys.has(key) && Number(entry.isRemove || 0) !== 0) {
+      mergedKeys.add(key);
+      merged.push(entry);
+    }
+  }
   return merged;
 }
 
 function manifestFor(files, root, stamp, now, digest) {
-  const booksIndex = files.map((entry) => ({
-    available: true,
-    contentUpdatedAt: entry.createDate || now.getTime(),
-    objectID: entry.objectID,
-    originalName: entry.displayName,
-    remoteName: path.basename(entryObjectPath(entry)),
-    remotePath: entryObjectPath(entry),
-    sha256: entrySha256(entry),
-    size: entrySize(entry),
-  }));
+  // The index is what other clients read to see which books exist; a tombstone
+  // is a deletion record, not an available download.
+  const booksIndex = files
+    .filter((entry) => Number(entry.isRemove || 0) === 0)
+    .map((entry) => ({
+      available: true,
+      contentUpdatedAt: entry.createDate || now.getTime(),
+      objectID: entry.objectID,
+      originalName: entry.displayName,
+      remoteName: path.basename(entryObjectPath(entry)),
+      remotePath: entryObjectPath(entry),
+      sha256: entrySha256(entry),
+      size: entrySize(entry),
+    }));
   const history = Array.isArray(root.snapshots) ? root.snapshots.slice() : [];
   history.push({
     createdAt: now.getTime(),
@@ -1000,6 +1295,8 @@ async function publish(client, files, previousDataPath, options = {}) {
 function resultMessage(result, ok) {
   let summary = `${ok ? '同步完成' : '同步部分失败'} · 下载 ${result.downloaded} · 上传 ${result.uploaded}`;
   if (result.removed) summary += ` · 删除 ${result.removed}`;
+  if (result.vanished) summary += ` · 云端已删 ${result.vanished}`;
+  if (result.skipped) summary += ` · ${result.skipped} 本云端无记录已保留`;
   return result.failures.length ? `${summary} · 失败 ${result.failures.length} 项` : summary;
 }
 
@@ -1013,6 +1310,8 @@ async function runSync(direction, options) {
     positions: 0,
     repaired: 0,
     removed: 0,
+    vanished: 0,
+    skipped: 0,
     failures: [],
     failureDetails: [],
     partial: false,
@@ -1032,6 +1331,8 @@ async function runSync(direction, options) {
       const files = await upload(client, result, snapshot);
       emit({ stage: 'writing', message: '写入云端快照' });
       await publish(client, files, snapshot.dataPath, { snapshot, baseFiles: snapshot.payload && snapshot.payload.files });
+      // Only after the manifest is committed is a new entry really in the cloud.
+      markCloudSeen(files);
     }
 
     result.partial = result.failures.length > 0;
@@ -1103,10 +1404,25 @@ async function removeBookExclusive(id) {
     const snapshot = await loadRemoteSnapshot(client);
     const files = cloneEntries(snapshot.payload && snapshot.payload.files);
     let changed = false;
+    const removedAt = Date.now();
     for (const entry of files) {
       if ((book.objectID && entry.objectID === book.objectID) || (book.remotePath && entryObjectPath(entry) === book.remotePath)) {
         entry.isRemove = 1;
-        entry.deleteDate = Date.now();
+        entry.deleteDate = removedAt;
+        // Deleting is an edit with the newest clock. Without this the tombstone
+        // keeps the book's old reading timestamp and any device that read the
+        // book later wins the merge, bringing the entry back from the dead.
+        entry.updatedAt = removedAt;
+        entry.progressUpdatedAt = removedAt;
+        changed = true;
+      }
+    }
+    if (!changed && files.length) {
+      // The snapshot no longer lists this book at all, but devices that have
+      // not synced yet would re-upload it. Publish the missing tombstone now.
+      const tombstone = tombstoneFor(book, removedAt, accountKey(settings), deviceId());
+      if (tombstone) {
+        files.push(tombstone);
         changed = true;
       }
     }
@@ -1149,6 +1465,7 @@ module.exports = {
     entrySha256,
     inspectLocalFile,
     cloudPath,
+    localNameFor,
     saveSettings: save,
     encrypt,
     state: () => Object.assign({}, syncState),

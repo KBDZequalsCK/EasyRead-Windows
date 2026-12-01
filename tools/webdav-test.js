@@ -488,10 +488,14 @@ async function testPartialAndRepairs() {
     title: 'repair-book', format: 'TXT', path: target, progress: 0, textProgress: 0, zenProgress: 0,
   }];
   result = await webdavSync.sync('download');
-  check('missing existing file is downloaded again', result.downloaded === 1 && fs.readFileSync(target, 'utf8') === 'correct-content');
-  fs.writeFileSync(target, 'xxxxxxx-content');
+  const repairedPath = library.data.books[0].path;
+  check('missing existing file is downloaded again',
+    result.downloaded === 1 && fs.readFileSync(repairedPath, 'utf8') === 'correct-content');
+  check('a content-addressed cloud file is renamed to the book title',
+    path.basename(repairedPath) === 'repair-book.txt', path.basename(repairedPath));
+  fs.writeFileSync(repairedPath, 'xxxxxxx-content');
   result = await webdavSync.sync('download');
-  check('same-size SHA mismatch is downloaded again', result.repaired === 1 && fs.readFileSync(target, 'utf8') === 'correct-content');
+  check('same-size SHA mismatch is downloaded again', result.repaired === 1 && fs.readFileSync(library.data.books[0].path, 'utf8') === 'correct-content');
   check('verified downloads leave no temporary files', fs.readdirSync(cloudDir).every((name) => !name.endsWith('.tmp')));
 
   resetCloud();
@@ -517,7 +521,8 @@ async function testPartialAndRepairs() {
     title: 'legacy-size', format: 'TXT', path: legacyTarget, progress: 0, textProgress: 0, zenProgress: 0,
   }];
   result = await webdavSync.sync('download');
-  check('legacy record without SHA at least enforces size', result.repaired === 1 && fs.readFileSync(legacyTarget, 'utf8') === 'right-size');
+  check('legacy record without SHA at least enforces size',
+    result.repaired === 1 && fs.readFileSync(library.data.books[0].path, 'utf8') === 'right-size');
 }
 
 async function testPartialUploadAndProgress() {
@@ -571,6 +576,285 @@ async function testBodyStallRecovery() {
   stallPaths.clear();
   const recovered = await webdavSync.sync('download');
   check('a later sync can run after body stall', recovered.ok === true && recovered.downloaded === 1, recovered.error);
+}
+
+async function testTombstoneDurability() {
+  // A deletion is not a progress edit. Reading the book on a third device must
+  // never outvote the tombstone: the live copy has the newer clock here.
+  const baseLive = {
+    objectID: 'dup-id', displayName: 'dup', fileType: 'txt', isRemove: 0,
+    progress: '10', updatedAt: 100, progressUpdatedAt: 100, deviceId: 'a',
+  };
+  const tombstone = {
+    objectID: 'dup-id', displayName: 'dup', fileType: 'txt', isRemove: 1,
+    deleteDate: 150, progress: '10', updatedAt: 150, progressUpdatedAt: 150, deviceId: 'b',
+  };
+  const readLater = Object.assign({}, baseLive, {
+    progress: '60', updatedAt: 900, progressUpdatedAt: 900, deviceId: 'c',
+  });
+
+  let merged = syncTest.rebaseEntries([tombstone], [readLater], [tombstone]);
+  check('a local tombstone outvotes a live copy with a newer clock',
+    merged.length === 1 && Number(merged[0].isRemove) === 1, JSON.stringify(merged));
+
+  merged = syncTest.rebaseEntries([baseLive], [baseLive], [tombstone]);
+  check('a remote tombstone outvotes an unchanged local copy',
+    merged.length === 1 && Number(merged[0].isRemove) === 1, JSON.stringify(merged));
+
+  merged = syncTest.rebaseEntries([baseLive], [readLater], [tombstone]);
+  check('a newer local read never resurrects a remote tombstone',
+    merged.length === 1 && Number(merged[0].isRemove) === 1, JSON.stringify(merged));
+
+  merged = syncTest.rebaseEntries([tombstone], [], []);
+  check('a tombstone known only to us survives our own publish',
+    merged.length === 1 && Number(merged[0].isRemove) === 1, JSON.stringify(merged));
+
+  // End to end: the tombstone this app writes must carry the newest clock and
+  // must survive a later publish from a device that still has the book.
+  resetCloud();
+  const cloud = remoteEntry('delete-me', 'tombstone-durability', 40, { updatedAt: 100, deviceId: 'device-a' });
+  seedSnapshot([cloud.entry]);
+  const cloudDir = path.join(supportDir(), 'CloudBooks');
+  fs.mkdirSync(cloudDir, { recursive: true });
+  const target = path.join(cloudDir, `${cloud.digest}.txt`);
+  fs.writeFileSync(target, cloud.buffer);
+  const book = {
+    id: 'cloud-delete', source: 'webdav', objectID: cloud.entry.objectID, remotePath: cloud.remotePath,
+    sha256: cloud.digest, title: 'delete-me', format: 'TXT', path: target,
+    progress: 0.4, textProgress: 0.4, zenProgress: 40, progressUpdatedAt: 100, deviceId: 'device-a',
+  };
+  library.data.books = [book];
+
+  const removal = await webdavSync.removeBook(book.id);
+  check('local removal publishes a tombstone', removal.ok === true, removal.error || removal.warning);
+  const firstPath = readRemoteJSON('manifest.json').dataPath;
+  const written = readRemoteJSON(firstPath).files.find((entry) => entry.objectID === cloud.entry.objectID);
+  check('the written tombstone keeps the library record deleted', !library.data.books.some((item) => item.id === 'cloud-delete'));
+  check('the tombstone carries the newest clock',
+    written && Number(written.isRemove) === 1 &&
+    Number(written.updatedAt) === Number(written.deleteDate) && Number(written.updatedAt) > 100,
+    JSON.stringify(written));
+
+  const rootManifest = readRemoteJSON('manifest.json');
+  check('the manifest index does not advertise a deleted book',
+    Array.isArray(rootManifest.books) &&
+    !rootManifest.books.some((item) => item.objectID === cloud.entry.objectID),
+    JSON.stringify(rootManifest.books && rootManifest.books.map((item) => item.objectID)));
+
+  const stillLive = Object.assign({}, written, {
+    isRemove: 0, progress: '77', updatedAt: 9e12, progressUpdatedAt: 9e12, deviceId: 'device-z',
+  });
+  delete stillLive.deleteDate;
+  const otherBase = Object.assign({}, stillLive, { progress: '40', updatedAt: 100, progressUpdatedAt: 100, deviceId: 'device-a' });
+  await syncTest.publish(clientFor('easyread'), [stillLive], 'snapshots/other-device/readerzen.json', { baseFiles: [otherBase] });
+  const after = readRemoteJSON(readRemoteJSON('manifest.json').dataPath);
+  const survivors = after.files.filter((entry) => entry.objectID === cloud.entry.objectID);
+  check('another device publishing the live book cannot revive it',
+    survivors.length === 1 && Number(survivors[0].isRemove) === 1, JSON.stringify(survivors));
+}
+
+async function testVanishedEntries() {
+  const cloudDir = path.join(supportDir(), 'CloudBooks');
+  fs.mkdirSync(cloudDir, { recursive: true });
+
+  const survivor = remoteEntry('keep-me', 'survivor-body', 10, { updatedAt: 100, deviceId: 'device-a' });
+  const vanished = remoteEntry('gone-me', 'vanished-body', 20, { updatedAt: 100, deviceId: 'device-a' });
+  seedSnapshot([survivor.entry]);
+
+  const survivorPath = path.join(cloudDir, `${survivor.digest}.txt`);
+  const vanishedPath = path.join(cloudDir, `${vanished.digest}.txt`);
+  fs.writeFileSync(survivorPath, survivor.buffer);
+  fs.writeFileSync(vanishedPath, vanished.buffer);
+
+  const keepBook = {
+    id: 'keep', source: 'webdav', objectID: survivor.entry.objectID, remotePath: survivor.remotePath,
+    sha256: survivor.digest, title: 'keep-me', format: 'TXT', path: survivorPath,
+    progress: 0.1, textProgress: 0.1, zenProgress: 10, progressUpdatedAt: 100, deviceId: 'device-a',
+    cloudSeenAt: 100,
+  };
+  const goneBook = {
+    id: 'gone', source: 'webdav', objectID: vanished.entry.objectID, remotePath: vanished.remotePath,
+    sha256: vanished.digest, title: 'gone-me', format: 'TXT', path: vanishedPath,
+    progress: 0.2, textProgress: 0.2, zenProgress: 20, progressUpdatedAt: 100, deviceId: 'device-a',
+    cloudSeenAt: 100,
+  };
+  library.data.books = [keepBook, goneBook];
+
+  const result = await webdavSync.sync('download');
+  check('an entry missing from the snapshot is treated as deleted',
+    result.ok === true && result.vanished === 1 && !library.data.books.some((book) => book.id === 'gone'),
+    result.error || JSON.stringify({ vanished: result.vanished }));
+  check('the vanished book file is removed', !fs.existsSync(vanishedPath));
+  const keptBook = library.data.books.find((book) => book.id === 'keep');
+  check('the cloud book that is still listed survives and is renamed',
+    !!keptBook && fs.existsSync(keptBook.path) && path.basename(keptBook.path) === 'keep-me.txt',
+    keptBook && path.basename(keptBook.path));
+
+  // A snapshot describing a different library must never mass-delete the shelf.
+  resetCloud();
+  const foreign = remoteEntry('foreign', 'someone-elses-book', 0, { updatedAt: 100 });
+  seedSnapshot([foreign.entry]);
+  fs.writeFileSync(vanishedPath, vanished.buffer);
+  library.data.books = [goneBook];
+  const guarded = await webdavSync.sync('download');
+  check('a foreign snapshot does not wipe the local shelf',
+    guarded.ok === true && library.data.books.some((book) => book.id === 'gone') && guarded.skipped === 1,
+    JSON.stringify({ skipped: guarded.skipped }));
+
+  // An empty snapshot is a broken publish, not a deletion of everything.
+  resetCloud();
+  seedSnapshot([]);
+  library.data.books = [goneBook];
+  const emptied = await webdavSync.sync('download');
+  check('an empty snapshot keeps the local shelf', emptied.ok === true && library.data.books.some((book) => book.id === 'gone'));
+
+  // Upload-only syncs must not resurrect a vanished book as a brand-new entry.
+  resetCloud();
+  seedSnapshot([survivor.entry]);
+  fs.writeFileSync(survivorPath, survivor.buffer);
+  fs.writeFileSync(vanishedPath, vanished.buffer);
+  library.data.books = [keepBook, goneBook];
+  const uploadOnly = await webdavSync.sync('upload');
+  const uploaded = readRemoteJSON(readRemoteJSON('manifest.json').dataPath).files;
+  check('upload-only honours the vanished entry',
+    uploadOnly.ok === true && uploadOnly.vanished === 1 && !library.data.books.some((book) => book.id === 'gone'),
+    uploadOnly.error);
+  check('the vanished book is not re-uploaded as a new entry',
+    uploaded.length === 1 && uploaded[0].objectID === survivor.entry.objectID, JSON.stringify(uploaded.map((e) => e.objectID)));
+
+  // A book whose upload never made it into the manifest stays absent from the
+  // snapshot for a very different reason: it must not be swept as deleted.
+  resetCloud();
+  seedSnapshot([survivor.entry]);
+  const pendingPath = path.join(cloudDir, 'pending-upload.txt');
+  fs.writeFileSync(pendingPath, 'pending-upload');
+  const pendingBook = {
+    id: 'pending', source: 'webdav', objectID: 'pending-object-id',
+    remotePath: 'objects/books/pending-object-id.txt', sha256: 'a'.repeat(64),
+    title: 'pending-upload', format: 'TXT', path: pendingPath,
+    progress: 0, textProgress: 0, zenProgress: 0, progressUpdatedAt: 100,
+  };
+  fs.writeFileSync(survivorPath, survivor.buffer);
+  library.data.books = [Object.assign({}, keepBook, { cloudSeenAt: 100 }), pendingBook];
+  const pending = await webdavSync.sync('download');
+  check('a book that never reached the manifest is not swept as deleted',
+    pending.ok === true && library.data.books.some((book) => book.id === 'pending') && fs.existsSync(pendingPath),
+    pending.error);
+
+  // Deleting a book the snapshot already lost must still leave a tombstone,
+  // otherwise every device that has not synced yet uploads it right back.
+  resetCloud();
+  const keeper = remoteEntry('keeper', 'keeper-body', 0, { updatedAt: 100 });
+  seedSnapshot([keeper.entry]);
+  const orphan = remoteEntry('orphan', 'orphan-body', 0, { updatedAt: 100 });
+  const orphanPath = path.join(cloudDir, `${orphan.digest}.txt`);
+  fs.writeFileSync(orphanPath, orphan.buffer);
+  library.data.books = [{
+    id: 'orphan', source: 'webdav', objectID: orphan.entry.objectID, remotePath: orphan.remotePath,
+    sha256: orphan.digest, title: 'orphan', format: 'TXT', path: orphanPath, fileSize: orphan.buffer.length,
+    progress: 0, textProgress: 0, zenProgress: 0, progressUpdatedAt: 100,
+  }];
+  const published = await webdavSync.removeBook('orphan');
+  const after = readRemoteJSON(readRemoteJSON('manifest.json').dataPath).files;
+  const tomb = after.find((entry) => entry.objectID === orphan.entry.objectID);
+  check('deleting a vanished book still publishes a tombstone',
+    published.ok === true && !!tomb && Number(tomb.isRemove) === 1,
+    published.error || published.warning || JSON.stringify(after.map((entry) => [entry.objectID, entry.isRemove])));
+  check('the patched-up deletion record does not drop the cloud book',
+    after.some((entry) => entry.objectID === keeper.entry.objectID && Number(entry.isRemove) === 0));
+}
+
+async function testLocalFileNames() {
+  resetCloud();
+  const cloudDir = path.join(supportDir(), 'CloudBooks');
+  fs.mkdirSync(cloudDir, { recursive: true });
+
+  const illegal = syncTest.localNameFor({ displayName: '心理罪:画像*教化场?', fileType: 'txt' });
+  check('illegal characters are replaced in local names', illegal === '心理罪 画像 教化场.txt', illegal);
+  check('reserved device names are escaped',
+    syncTest.localNameFor({ displayName: 'CON', fileType: 'txt' }) === '_CON.txt');
+  const long = syncTest.localNameFor({ displayName: '长'.repeat(200), fileType: 'epub' });
+  check('over-long titles are truncated', long.length === 75 && long.endsWith('.epub'), String(long.length));
+  check('an entry without a title still gets a file name',
+    /^.{1,}\.txt$/.test(syncTest.localNameFor({ displayName: '', objectID: 'abcdef12', fileType: 'txt' })));
+
+  library.data.books = [{ id: 'taken', path: path.join(cloudDir, '同名书.txt') }];
+  check('a duplicate title is suffixed instead of overwriting',
+    syncTest.localNameFor({ displayName: '同名书', fileType: 'txt' }) === '同名书 (2).txt');
+
+  // End to end: a fresh download lands under the title, not the content hash.
+  resetCloud();
+  const odd = remoteEntry('心理罪:画像*教化场?', 'odd-name-content');
+  seedSnapshot([odd.entry]);
+  const result = await webdavSync.sync('download');
+  const record = library.data.books[0];
+  check('a downloaded book is stored under its title',
+    result.downloaded === 1 && path.basename(record.path) === '心理罪 画像 教化场.txt', path.basename(record.path || ''));
+  check('the renamed file is still recognised as a cloud copy', syncTest.cloudPath(record.path));
+  check('the stored file keeps its content', fs.readFileSync(record.path, 'utf8') === 'odd-name-content');
+
+  // A folder import may alias the same CloudBooks file; it must follow the rename.
+  resetCloud();
+  const shared = remoteEntry('共用文件', 'shared-content');
+  seedSnapshot([shared.entry]);
+  const sharedPath = path.join(cloudDir, path.basename(shared.remotePath));
+  fs.writeFileSync(sharedPath, shared.buffer);
+  library.data.books = [
+    {
+      id: 'shared-cloud', source: 'webdav', objectID: shared.entry.objectID, remotePath: shared.remotePath,
+      sha256: shared.digest, title: '共用文件', format: 'TXT', path: sharedPath,
+      progress: 0, textProgress: 0, zenProgress: 0, cloudSeenAt: 100,
+    },
+    {
+      id: 'shared-folder', source: 'folder', title: '共用文件（导入）', format: 'TXT', path: sharedPath,
+      progress: 0.5, textProgress: 0.5,
+    },
+  ];
+  await webdavSync.sync('download');
+  const alias = library.data.books.find((book) => book.id === 'shared-folder');
+  check('a folder import that aliases the cloud file follows the rename',
+    !!alias && path.basename(alias.path) === '共用文件.txt' && fs.existsSync(alias.path),
+    alias && path.basename(alias.path));
+}
+
+async function testStaleObjectPointer() {
+  resetCloud();
+  // Another client replaced the file: new object, new fileSize, but the entry's
+  // own pointer still names the previous object.
+  const fresh = remoteEntry('《桥头楼上》', 'the full text of the book', 0, { updatedAt: 200, deviceId: 'device-phone' });
+  const staleContent = Buffer.from('old truncated copy');
+  const staleDigest = crypto.createHash('sha256').update(staleContent).digest('hex');
+  const stalePath = `objects/books/${staleDigest}.txt`;
+  setResource(keyFor(stalePath), staleContent);
+
+  const stale = Object.assign({}, fresh.entry, {
+    fileSize: String(fresh.buffer.length),
+    extraJSON: JSON.stringify({ schemaVersion: 1, webdav: { path: stalePath, sha256: staleDigest } }),
+  });
+  seedSnapshot([stale]);
+  setResource(keyFor('manifest.json'), JSON.stringify({
+    app: 'readerZen', formatVersion: 3, dataPath: 'snapshots/base/readerzen.json',
+    books: [{
+      available: true, objectID: fresh.entry.objectID, originalName: '《桥头楼上》',
+      remoteName: path.basename(fresh.remotePath), remotePath: fresh.remotePath,
+      sha256: fresh.digest, size: fresh.buffer.length,
+    }],
+  }));
+
+  const result = await webdavSync.sync('download');
+  check('a stale object pointer falls back to the manifest index',
+    result.ok === true && result.downloaded === 1 &&
+    fs.readFileSync(library.data.books[0].path, 'utf8') === 'the full text of the book', result.error);
+  check('the record trusts the object the index names',
+    String(library.data.books[0].sha256).toLowerCase() === fresh.digest);
+
+  const repaired = await webdavSync.sync('auto');
+  const entry = readRemoteJSON(readRemoteJSON('manifest.json').dataPath).files
+    .find((item) => item.objectID === fresh.entry.objectID);
+  const extra = JSON.parse(entry.extraJSON);
+  check('publishing repairs the stale pointer',
+    repaired.ok === true && extra.webdav.path === fresh.remotePath && extra.webdav.sha256 === fresh.digest,
+    entry.extraJSON);
 }
 
 async function testRemoteDeletion() {
@@ -662,6 +946,10 @@ async function main() {
   await testPartialAndRepairs();
   await testPartialUploadAndProgress();
   await testBodyStallRecovery();
+  await testTombstoneDurability();
+  await testVanishedEntries();
+  await testLocalFileNames();
+  await testStaleObjectPointer();
   await testRemoteDeletion();
 
   const duplicate = await Promise.all([webdavSync.sync('download'), webdavSync.sync('download')]);
