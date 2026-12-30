@@ -1,3 +1,17 @@
+> **本仓库已合并到 [KBDZequalsCK/EasyRead](https://github.com/KBDZequalsCK/EasyRead)。**
+>
+> EasyRead 的四个平台版本（macOS / Windows / HarmonyOS / Android）现在共用一个仓库，
+> Windows 的源码在 [`apps/windows/`](https://github.com/KBDZequalsCK/EasyRead/tree/main/apps/windows)，
+> 完整提交历史也保留在那里。
+>
+> 这次合并还统一了云端同步协议（见
+> [`packages/spec/PROTOCOL.md`](https://github.com/KBDZequalsCK/EasyRead/blob/main/packages/spec/PROTOCOL.md)），
+> 四个客户端会跑同一组测试向量。本仓库归档保留，只作历史参考。
+>
+> **Releases 说明：** 本仓库原有的 release 仍然可用。新的构建产物会发布到
+> [EasyRead 仓库的 Releases](https://github.com/KBDZequalsCK/EasyRead/releases)，
+> tag 格式为 `windows-v1.0.1` / `macos-v0.9.6` / `harmony-v1.1.0` / `android-v1.0.0`。
+
 # EasyRead for Windows
 
 [![Build](https://github.com/KBDZequalsCK/EasyRead-Windows/actions/workflows/build.yml/badge.svg)](https://github.com/KBDZequalsCK/EasyRead-Windows/actions/workflows/build.yml)
